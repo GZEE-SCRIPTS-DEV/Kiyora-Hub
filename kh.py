@@ -8,6 +8,8 @@ Começando (igual ao GitHub):
   cd MEU-REPO         (edite os arquivos)
   kh push -m "o que mudou"
 
+O kh envia arquivos de texto e também imagens, PDF, zip, áudio, vídeo curto etc. (até 10 MB cada,
+50 MB no total por conta). Não envia executáveis do Windows (.exe, .dll, .msi...).
 
 Fluxo mais fácil: entre na pasta do projeto, ligue ela a um repositório e envie:
   cd minha-pasta
@@ -26,7 +28,7 @@ Uso:
   kh repos                lista seus repositórios
   kh new NOME [descrição] cria um repositório
   kh ls REPO              lista os arquivos do repositório
-  kh push REPO [PASTA]    envia os arquivos de texto da pasta (padrão: pasta atual)
+  kh push REPO [PASTA]    envia os arquivos da pasta: texto, imagens, PDF, zip... (padrão: pasta atual)
         --dry        só mostra o que seria enviado
         -m "texto"   mensagem do commit (padrão: automática)
   kh pull REPO [PASTA]    baixa o repositório (use -f para sobrescrever)
@@ -42,12 +44,14 @@ Com a pasta ligada (kh link), o nome do repositório pode ser omitido:
   kh push   |   kh push -m "texto"   |   kh pull   |   kh ls   |   kh history
   kh logout               remove o token salvo
 """
-import fnmatch, getpass, json, os, pathlib, re, stat, sys, urllib.error, urllib.request
+import fnmatch, getpass, json, os, pathlib, re, stat, sys, time, urllib.error, urllib.request
 
 URL = os.environ.get("KH_URL", "https://kiyora-hub.pages.dev").rstrip("/")
 CFG = pathlib.Path(os.environ.get("KH_CONFIG", str(pathlib.Path.home() / ".kiyora.json")))
-UA = "kh-cli/1.6"
+UA = "kh-cli/1.7"
 MAX_CHARS, BATCH_FILES, BATCH_CHARS = 200000, 25, 1500000
+BIN_MAX = 10 * 1024 * 1024                       # arquivos que não são texto: até 10 MB cada
+BIN_BLOCK = re.compile(r"\.(exe|msi|scr|dll|apk|com|vbs|bat|cmd)$", re.I)
 RE_PATH = re.compile(r"^[A-Za-z0-9._ -]+(/[A-Za-z0-9._ -]+){0,5}$")
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".idea", ".vscode", ".gradle", "dist", "build"}
 SKIP_FILES = [".env", ".env.*", "*.pem", "*.key", "*.p12", "id_rsa*", ".kiyora.json", ".kiyora-repo", "kh.py", ".DS_Store", "*.pyc", "*.log"]
@@ -66,6 +70,15 @@ ERR = {
     "servidor_sem_permissao_banco": "A conta de serviço não tem permissão no Firestore. Dê a ela o papel 'Usuário do Cloud Datastore' no Google Cloud.",
     "erro_interno": "Erro interno do servidor. Tente de novo; se continuar, avise o administrador.",
     "muitas_requisicoes": "Muitas requisições. Aguarde um pouco e tente de novo.",
+    "tipo_nao_permitido": "Esse tipo de arquivo não é permitido (executável do Windows).",
+    "arquivo_grande": "Arquivo maior que 10 MB.",
+    "cota_excedida": "Você passou da cota de arquivos grandes da sua conta (50 MB no total). Apague alguns com: kh rm REPO ARQUIVO",
+    "limite_arquivos": "Limite de 100 arquivos por repositório.",
+    "faltam_partes": "O envio ficou incompleto. Rode o kh push de novo.",
+    "parte_corrompida": "Uma parte do arquivo chegou corrompida. Rode o kh push de novo.",
+    "parte_tamanho": "O arquivo mudou durante o envio. Rode o kh push de novo.",
+    "envio_nao_encontrado": "O envio expirou. Rode o kh push de novo.",
+    "envio_encerrado": "Esse envio já foi concluído.",
     "codigo_expirado": "O código expirou ou já foi usado. Rode de novo: kh login",
     "codigo_invalido": "Código inválido. Rode de novo: kh login",
     "token_expirado": "Este token expirou. Gere outro no site (Repositórios > Conectar pelo terminal) e rode: kh login",
@@ -90,7 +103,12 @@ def save(token):
     except Exception:
         pass
 
-def api(token, op, **kw):
+class ApiError(Exception):
+    def __init__(self, msg, transient=False, key=""):
+        Exception.__init__(self, msg)
+        self.msg, self.transient, self.key = msg, transient, key
+
+def _call(token, op, kw):
     body = json.dumps(dict(op=op, **kw)).encode()
     hdrs = {"content-type": "application/json", "user-agent": UA}
     if token:
@@ -110,9 +128,27 @@ def api(token, op, **kw):
             msg += "\nDetalhe: " + j["detalhe"]
         if key == "muitas_requisicoes" and j.get("retry_s"):
             msg += " (cerca de %ss)" % j["retry_s"]
-        die(msg)
+        raise ApiError(msg, transient=(e.code >= 500 or e.code == 429), key=key)
     except urllib.error.URLError as e:
-        die("sem conexão com %s (%s)" % (URL, e.reason))
+        raise ApiError("sem conexão com %s (%s)" % (URL, e.reason), transient=True, key="rede")
+    except OSError as e:
+        raise ApiError("a conexão com %s falhou (%s)" % (URL, e), transient=True, key="rede")
+
+def api(token, op, **kw):
+    try:
+        return _call(token, op, kw)
+    except ApiError as e:
+        die(e.msg)
+
+def api_retry(token, op, tries=4, **kw):
+    """como api(), mas tenta de novo se a internet do celular falhar; se não der, levanta ApiError"""
+    for i in range(tries):
+        try:
+            return _call(token, op, kw)
+        except ApiError as e:
+            if not e.transient or i == tries - 1:
+                raise
+            time.sleep(min(float(os.environ.get("KH_RETRY", "1")) * (2 ** i), 10))
 
 def take_msg(a):
     """tira '-m texto' da lista de argumentos e devolve (args, msg)"""
@@ -179,11 +215,12 @@ def ignored(rel, patterns):
     return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel, p) for p in patterns)
 
 def collect(root):
+    """separa o que é texto (enviado como texto) do que é binário/grande (enviado em partes)"""
     pats = list(SKIP_FILES)
     kh = root / ".khignore"
     if kh.is_file():
         pats += [l.strip() for l in kh.read_text(errors="ignore").splitlines() if l.strip() and not l.startswith("#")]
-    files, skipped = [], []
+    files, bins, skipped = [], [], []
     for dp, dns, fns in os.walk(root):
         dns[:] = sorted(d for d in dns if d not in SKIP_DIRS)
         for fn in sorted(fns):
@@ -195,23 +232,60 @@ def collect(root):
                 skipped.append((rel, "nome ou caminho não permitido (letras, números, . _ - e espaço; até 6 pastas)"))
                 continue
             try:
-                data = full.read_bytes()
-            except Exception:
+                size = full.stat().st_size
+                with open(full, "rb") as f:
+                    head = f.read(8000)
+            except OSError:
                 skipped.append((rel, "não foi possível ler"))
                 continue
-            if b"\x00" in data[:8000]:
-                skipped.append((rel, "arquivo binário (envie pelo site)"))
+            texto = None
+            if b"\x00" not in head and size <= MAX_CHARS * 4:
+                try:
+                    cand = full.read_bytes().decode("utf-8")
+                    if len(cand) <= MAX_CHARS:
+                        texto = cand
+                except (UnicodeDecodeError, OSError):
+                    texto = None
+            if texto is not None:
+                files.append((rel, texto))
                 continue
-            try:
-                text = data.decode("utf-8")
-            except UnicodeDecodeError:
-                skipped.append((rel, "não é texto UTF-8"))
-                continue
-            if len(text) > MAX_CHARS:
-                skipped.append((rel, "maior que 200000 caracteres"))
-                continue
-            files.append((rel, text))
-    return files, skipped
+            if BIN_BLOCK.search(rel):
+                skipped.append((rel, "tipo não permitido (executável do Windows)"))
+            elif size < 1:
+                skipped.append((rel, "arquivo vazio"))
+            elif size > BIN_MAX:
+                skipped.append((rel, "maior que 10 MB (%.1f MB)" % (size / 1048576)))
+            else:
+                bins.append((rel, full, size))
+    return files, bins, skipped
+
+def _sha256_file(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1048576), b""):
+            h.update(b)
+    return h.hexdigest()
+
+def upload_bin(t, repo, rel, full, size, msg):
+    """envia um arquivo que não é texto em partes de 256 KB; devolve 'same' ou 'sent'"""
+    import base64, hashlib
+    j = api_retry(t, "bin_start", repo=repo, path=rel, size=size, sha=_sha256_file(full))
+    if j.get("same"):
+        return "same"
+    ch, n, fid = int(j["chunk"]), int(j["n"]), j["fid"]
+    with open(full, "rb") as f:
+        for i in range(n):
+            data = f.read(ch)
+            api_retry(t, "bin_chunk", fid=fid, i=i, data=base64.b64encode(data).decode(), sha=hashlib.sha256(data).hexdigest())
+            if sys.stdout.isatty() and n > 2:
+                sys.stdout.write("\r  enviando %s: %d%%" % (rel, (i + 1) * 100 // n))
+                sys.stdout.flush()
+    if sys.stdout.isatty() and n > 2:
+        sys.stdout.write("\r" + " " * (len(rel) + 24) + "\r")
+    kw = {"msg": msg} if msg else {}
+    api_retry(t, "bin_done", fid=fid, **kw)
+    return "sent"
 
 def abrir(url):
     """tenta abrir o endereço no navegador do aparelho (Termux, Linux, Mac); se não der, o usuário abre à mão"""
@@ -303,17 +377,18 @@ def cmd_push(a):
     root = pathlib.Path(rest[0] if rest else ".").resolve()
     if not root.is_dir():
         die("pasta não encontrada: %s" % root)
-    files, skipped = collect(root)
-    print("%d arquivo(s) de texto para enviar de %s" % (len(files), root))
+    files, bins, skipped = collect(root)
+    print("%d arquivo(s) de texto e %d arquivo(s) não-texto (imagem, PDF, zip...) para enviar de %s" % (len(files), len(bins), root))
     for rel, why in skipped:
         print("  ignorado: %s (%s)" % (rel, why))
-    if dry or not files:
+    if dry or not (files or bins):
         for rel, _ in files:
             print("  " + rel)
+        for rel, _, size in bins:
+            print("  %s  [arquivo, %.1f MB]" % (rel, size / 1048576))
         return
     t = need_token()
-    sent = 0
-    same = 0
+    sent = same = 0
     rejected = []
     batch, size = [], 0
     def flush():
@@ -334,9 +409,24 @@ def cmd_push(a):
         batch.append((rel, text))
         size += len(text)
     flush()
+    nbin = 0
+    for rel, full, sz in bins:
+        try:
+            r = upload_bin(t, repo, rel, full, sz, msg)
+        except ApiError as e:
+            rejected.append({"path": rel, "reason": e.msg})
+            if e.key == "cota_excedida":
+                print("  parando os envios grandes: " + e.msg)
+                break
+            continue
+        if r == "same":
+            same += 1
+        else:
+            nbin += 1
+            print("  enviado: %s  [%.1f MB]" % (rel, sz / 1048576))
     for r in rejected:
-        print("  recusado pelo servidor: %s (%s)" % (r["path"], r["reason"]))
-    print("Pronto: %d enviado(s), %d já estavam iguais, %d recusado(s)." % (sent, same, len(rejected)))
+        print("  recusado: %s (%s)" % (r["path"], r["reason"]))
+    print("Pronto: %d de texto, %d arquivo(s) grande(s), %d já estavam iguais, %d recusado(s)." % (sent, nbin, same, len(rejected)))
 
 def _pull(t, repo, dest, force):
     ls = api(t, "ls", repo=repo)["files"]
@@ -358,7 +448,7 @@ def _pull(t, repo, dest, force):
                 continue
             out.parent.mkdir(parents=True, exist_ok=True)
             if f.get("url"):
-                if not f["url"].startswith("https://"):
+                if not (f["url"].startswith("https://") or f["url"].startswith(URL + "/")):
                     continue
                 try:
                     req = urllib.request.Request(f["url"], headers={"user-agent": UA})
