@@ -9,13 +9,20 @@ const J = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: 
 const RE_TOKEN = /^kh_[a-f0-9]{48}$/, RE_NAME = /^[A-Za-z0-9._-]{1,60}$/;
 const okPath = p => typeof p === "string" && /^[A-Za-z0-9._ -]+(\/[A-Za-z0-9._ -]+){0,5}$/.test(p) && p.length <= 200 && !p.split("/").some(s => s === "." || s === ".." || s !== s.trim());
 const SECRET = /(ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[A-Za-z0-9_-]{24,}|xox[bap]-[A-Za-z0-9-]{20,}|kh_[a-f0-9]{48})/;
+// Arquivos que não são texto (imagens, PDF, zip...) ficam no Firestore em pedaços de 256 KB e são servidos por /f/<id>/<nome>.
+// Limites (ajuste aqui): por arquivo e por conta. O plano gratuito do Firestore tem 1 GiB no total, dividido entre todos.
+const CH = 262144, BIN_FILE_MAX = 10 * 1048576, BIN_USER_MAX = 50 * 1048576, PEND_MS = 3600000;
+const RBLOCK = /\.(exe|msi|scr|dll|apk|com|vbs|bat|cmd)$/i;
+const BMIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif", bmp: "image/bmp", mp3: "audio/mpeg", ogg: "audio/ogg", wav: "audio/wav", m4a: "audio/mp4", flac: "audio/flac", mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", pdf: "application/pdf", zip: "application/zip", gz: "application/gzip", tar: "application/x-tar", "7z": "application/x-7z-compressed", rar: "application/vnd.rar", ttf: "font/ttf", woff: "font/woff", woff2: "font/woff2" };
+const binMime = p => BMIME[(p.split(".").pop() || "").toLowerCase()] || "application/octet-stream";
+const blobFid = url => { const m = String(url || "").match(/\/f\/([a-f0-9]{24})\//); return m ? m[1] : "" };
 const MIMES = { md: "text/markdown", json: "application/json", html: "text/html", css: "text/css", js: "text/javascript", ts: "text/typescript", py: "text/x-python", java: "text/x-java", sh: "text/x-shellscript", csv: "text/csv", xml: "application/xml", yml: "text/yaml", yaml: "text/yaml" };
 const mime = p => MIMES[(p.split(".").pop() || "").toLowerCase()] || "text/plain";
 const rid = (repo, path) => repo + "__" + path.replace(/\//g, "~");
 const enc = new TextEncoder();
 const S = v => ({ stringValue: String(v) }), I = v => ({ integerValue: String(Math.trunc(v)) }), B = v => ({ booleanValue: !!v });
 const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, "0")).join("");
-const un = f => { const o = {}; for (const k in f || {}) { const v = f[k]; o[k] = v.stringValue !== undefined ? v.stringValue : v.integerValue !== undefined ? Number(v.integerValue) : v.booleanValue !== undefined ? v.booleanValue : v.arrayValue ? (v.arrayValue.values || []).map(x => x.stringValue) : v.timestampValue !== undefined ? v.timestampValue : null } return o };
+const un = f => { const o = {}; for (const k in f || {}) { const v = f[k]; o[k] = v.stringValue !== undefined ? v.stringValue : v.integerValue !== undefined ? Number(v.integerValue) : v.booleanValue !== undefined ? v.booleanValue : v.arrayValue ? (v.arrayValue.values || []).map(x => x.stringValue) : v.timestampValue !== undefined ? v.timestampValue : v.bytesValue !== undefined ? v.bytesValue : null } return o };
 const eq = (f, v) => ({ fieldFilter: { field: { fieldPath: f }, op: "EQUAL", value: { stringValue: v } } });
 const b64u = b => { let s = ""; const u = new Uint8Array(b); for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") };
 const rnd = n => { const a = crypto.getRandomValues(new Uint8Array(n)); return [...a].map(x => "abcdefghijklmnopqrstuvwxyz0123456789"[x % 36]).join("") };
@@ -107,6 +114,7 @@ function mk(sa, at) {
     patch: (p, fields, mask) => call("PATCH", p, { fields }, mask ? "?" + mask.map(m => "updateMask.fieldPaths=" + E(m)).join("&") : ""),
     query: async q => ((await call("POST", ":runQuery", { structuredQuery: q })) || []).filter(x => x.document).map(x => x.document),
     count: async (q, upTo) => { const r = await call("POST", ":runAggregationQuery", { structuredAggregationQuery: { structuredQuery: q, aggregations: [{ alias: "n", count: { upTo: String(upTo) } }] } }); const v = r && r[0] && r[0].result && r[0].result.aggregateFields && r[0].result.aggregateFields.n; return v ? Number(v.integerValue) : 0 },
+    sum: async (q, field) => { const r = await call("POST", ":runAggregationQuery", { structuredAggregationQuery: { structuredQuery: q, aggregations: [{ alias: "s", sum: { field: { fieldPath: field } } }] } }); const v = r && r[0] && r[0].result && r[0].result.aggregateFields && r[0].result.aggregateFields.s; return v ? Number(v.integerValue !== undefined ? v.integerValue : v.doubleValue || 0) : 0 },
     commit: w => call("POST", ":commit", { writes: w }),
     batchGet: async names => ((await call("POST", ":batchGet", { documents: names })) || []).filter(x => x.found).map(x => x.found),
   };
@@ -158,20 +166,21 @@ export async function onRequestPost({ request, env, waitUntil }) {
     const now = Date.now(), rl = await db.get("/climeta/" + E(uid));
     let w = 0, n = 0; if (rl) { const x = un(rl.fields); w = x.w || 0; n = x.n || 0 }
     if (now - w > WIN) { w = now; n = 0 }
-    if (n >= MAXREQ) return J({ ok: false, error: "muitas_requisicoes", retry_s: Math.max(1, Math.ceil((w + WIN - now) / 1000)) }, 429);
-    await db.patch("/climeta/" + E(uid), { w: I(w), n: I(n + 1) });
+    const WT = b.op === "bin_chunk" ? 2 : 10;   // cada pedaço de arquivo pesa 1/5 de uma chamada comum (n guarda "décimos")
+    if (n + WT > MAXREQ * 10) return J({ ok: false, error: "muitas_requisicoes", retry_s: Math.max(1, Math.ceil((w + WIN - now) / 1000)) }, 429);
+    await db.patch("/climeta/" + E(uid), { w: I(w), n: I(n + WT) });
 
     const ip = maskIp(request.headers.get("cf-connecting-ip")), cc = String(request.headers.get("cf-ipcountry") || "").slice(0, 2).toUpperCase();
     if (now - (t.last || 0) > 600000) await db.patch("/tokens/" + h, { last: I(now), lcc: S(cc), lip: S(ip) }, ["last", "lcc", "lip"]);
 
     const op = b.op, meta = { n: 0, repo: "" };
     let res;
-    if (t.sc === "r" && ["new", "push", "rm"].includes(op)) res = J({ ok: false, error: "token_somente_leitura" }, 403);
-    else if (t.rp && (op === "new" || (["ls", "get", "history", "push", "rm"].includes(op) && b.repo !== t.rp))) res = J({ ok: false, error: "token_outro_repo" }, 403);
-    else res = await handle(db, E, { b, op, uid, t, now, meta });
+    if (t.sc === "r" && ["new", "push", "rm", "bin_start", "bin_chunk", "bin_done"].includes(op)) res = J({ ok: false, error: "token_somente_leitura" }, 403);
+    else if (t.rp && (op === "new" || (["ls", "get", "history", "push", "rm", "bin_start"].includes(op) && b.repo !== t.rp))) res = J({ ok: false, error: "token_outro_repo" }, 403);
+    else res = await handle(db, E, { b, op, uid, t, now, meta, origin: new URL(request.url).origin });
 
     // registro de uso (privado do dono): só operações relevantes; some sozinho em 30 dias se o TTL estiver ligado
-    if (["whoami", "new", "push", "rm", "ls"].includes(op)) {
+    if (["whoami", "new", "push", "rm", "ls", "bin_done"].includes(op)) {
       const p = writeLog(db, { uid, op, repo: meta.repo || (typeof b.repo === "string" ? b.repo.slice(0, 60) : ""), tk: t.name, tid: h.slice(0, 8), ok: res.status < 400, ip, cc, n: meta.n, now });
       if (typeof waitUntil === "function") waitUntil(p); else await p;
     }
@@ -248,7 +257,25 @@ async function publicOp(b, env, request, waitUntil) {
   return J({ ok: true, pending: false, token: tok, uid, name, sc, ex, nome: pr ? un(pr.fields).name || "" : "" });
 }
 
-async function handle(db, E, { b, op, uid, t, now, meta }) {
+// apaga o arquivo grande (meta + pedaços) guardado para um fid
+async function blobCleanup(db, fid) {
+  if (!fid) return [];
+  const m = await db.get("/rmeta/" + fid), w = [{ delete: db.root + "/rmeta/" + fid }];
+  const n = m ? Math.min(Math.max(+un(m.fields).n || 0, 0), 64) : 0;
+  for (let i = 0; i < n; i++) w.push({ delete: db.root + "/rblobs/" + fid + "_" + i });
+  return w;
+}
+const sumUsed = (db, uid) => db.sum({ from: [{ collectionId: "rmeta" }], where: eq("uid", uid) }, "size");
+// libera envios que começaram e nunca terminaram (mais de 1 hora)
+async function cleanupPending(db, uid, now) {
+  const ds = await db.query({ from: [{ collectionId: "rmeta" }], where: eq("uid", uid), limit: 100 });
+  let w = [], freed = 0;
+  for (const d of ds) { const x = un(d.fields), fid = d.name.split("/").pop(); if (x.st === "pending" && (x.at || 0) < now - PEND_MS) { w.push({ delete: d.name }); for (let i = 0; i < Math.min(x.n || 0, 64); i++) w.push({ delete: db.root + "/rblobs/" + fid + "_" + i }); freed += x.size || 0 } if (w.length >= 400) { await db.commit(w); w = [] } }
+  if (w.length) await db.commit(w);
+  return freed;
+}
+
+async function handle(db, E, { b, op, uid, t, now, meta, origin }) {
   const repoOf = async name => {
     if (typeof name !== "string" || !RE_NAME.test(name) || name === "." || name === "..") return null;
     const id = uid + "__" + name, d = await db.get("/repos/" + E(id));
@@ -293,9 +320,72 @@ async function handle(db, E, { b, op, uid, t, now, meta }) {
     return J({ ok: true, name });
   }
 
+  if (op === "bin_chunk" || op === "bin_done") {
+    const fid = String(b.fid || "");
+    if (!/^[a-f0-9]{24}$/.test(fid)) return J({ ok: false, error: "envio_invalido" }, 400);
+    const md = await db.get("/rmeta/" + fid), mx = md ? un(md.fields) : null;
+    if (!mx || mx.uid !== uid) return J({ ok: false, error: "envio_nao_encontrado" }, 404);
+    if (t.rp && mx.rn !== t.rp) return J({ ok: false, error: "token_outro_repo" }, 403);
+    meta.repo = mx.rn || "";
+    if (op === "bin_chunk") {
+      if (mx.st !== "pending") return J({ ok: false, error: "envio_encerrado" }, 409);
+      const i = b.i;
+      if (!Number.isInteger(i) || i < 0 || i >= mx.n) return J({ ok: false, error: "parte_invalida" }, 400);
+      const data = String(b.data || ""), want = i < mx.n - 1 ? CH : mx.size - (mx.n - 1) * CH;
+      if (!/^[A-Za-z0-9+/]*={0,2}$/.test(data) || data.length > Math.ceil(CH / 3) * 4 + 4) return J({ ok: false, error: "parte_invalida" }, 400);
+      let bytes; try { bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0)) } catch { return J({ ok: false, error: "parte_invalida" }, 400) }
+      if (bytes.length !== want) return J({ ok: false, error: "parte_tamanho", esperado: want }, 400);
+      if (hex(await crypto.subtle.digest("SHA-256", bytes)) !== String(b.sha || "").toLowerCase()) return J({ ok: false, error: "parte_corrompida" }, 400);
+      try {
+        await db.commit([
+          { update: { name: db.root + "/rblobs/" + fid + "_" + i, fields: { fid: S(fid), uid: S(uid), i: I(i), d: { bytesValue: data } } }, currentDocument: { exists: false } },
+          { update: { name: db.root + "/rmeta/" + fid }, updateMask: { fieldPaths: [] }, updateTransforms: [{ fieldPath: "got", increment: { integerValue: "1" } }], currentDocument: { exists: true } },
+        ]);
+      } catch (e) { if (e && e.status === 409) return J({ ok: true, dup: true }); throw e }
+      return J({ ok: true, i });
+    }
+    // bin_done
+    if (mx.st === "ok") return J({ ok: true, repetido: true });
+    if (mx.got !== mx.n) return J({ ok: false, error: "faltam_partes", recebidas: mx.got || 0, total: mx.n }, 409);
+    const rpd = await repoOf(mx.rn);
+    if (!rpd) return noRepo();
+    const old = await db.get("/rfiles/" + E(rid(rpd.id, mx.path))), ox = old ? un(old.fields) : null;
+    const nm = mx.path.split("/").pop().replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 60) || "arquivo", url = origin + "/f/" + fid + "/" + nm;
+    const w = [
+      { update: { name: db.root + "/rmeta/" + fid, fields: { st: S("ok") } }, updateMask: { fieldPaths: ["st"] }, currentDocument: { exists: true } },
+      { update: { name: db.root + "/rfiles/" + rid(rpd.id, mx.path), fields: { repo: S(rpd.id), uid: S(uid), path: S(mx.path), content: S(""), url: S(url), size: I(mx.size), mime: S(mx.mime), at: I(now) } } },
+    ];
+    if (ox && ox.url && blobFid(ox.url) && blobFid(ox.url) !== fid) w.push(...await blobCleanup(db, blobFid(ox.url)));
+    w.push(...commitWrites(db, { repoId: rpd.id, uid, msg: typeof b.msg === "string" && b.msg.trim() ? b.msg.trim().slice(0, 200) : (ox ? "Atualiza " : "Adiciona ") + mx.path, changes: [{ p: mx.path, op: ox ? "m" : "a", size: mx.size, bin: true }], now }));
+    w.push(repoTouch(db, rpd.id, now));
+    await db.commit(w); meta.n = 1;
+    return J({ ok: true, path: mx.path, url });
+  }
+
   const rp = await repoOf(b.repo);
   if (!rp) return noRepo();
   meta.repo = rp.name;
+
+  if (op === "bin_start") {
+    const p = b.path, size = b.size, sha = String(b.sha || "").toLowerCase();
+    if (!okPath(p)) return J({ ok: false, error: "caminho_invalido" }, 400);
+    if (RBLOCK.test(p)) return J({ ok: false, error: "tipo_nao_permitido" }, 400);
+    if (!Number.isInteger(size) || size < 1) return J({ ok: false, error: "tamanho_invalido" }, 400);
+    if (size > BIN_FILE_MAX) return J({ ok: false, error: "arquivo_grande", max: BIN_FILE_MAX }, 413);
+    if (!/^[a-f0-9]{64}$/.test(sha)) return J({ ok: false, error: "hash_invalido" }, 400);
+    const rf = await db.get("/rfiles/" + E(rid(rp.id, p)));
+    let oldSize = 0;
+    if (rf) {
+      const x = un(rf.fields), ofid = blobFid(x.url);
+      if (ofid) { const om = await db.get("/rmeta/" + ofid); if (om) { const mx = un(om.fields); if (mx.st === "ok" && mx.sha === sha) return J({ ok: true, same: true }); oldSize = mx.size || 0 } }
+    } else if (await db.count({ from: [{ collectionId: "rfiles" }], where: eq("repo", rp.id) }, MAXF + 5) >= MAXF) return J({ ok: false, error: "limite_arquivos" }, 403);
+    let used = await sumUsed(db, uid);
+    if (used - oldSize + size > BIN_USER_MAX) { await cleanupPending(db, uid, now); used = await sumUsed(db, uid) }
+    if (used - oldSize + size > BIN_USER_MAX) return J({ ok: false, error: "cota_excedida", usado: used, limite: BIN_USER_MAX }, 413);
+    const fid = hex(crypto.getRandomValues(new Uint8Array(12))), n = Math.ceil(size / CH);
+    await db.commit([{ update: { name: db.root + "/rmeta/" + fid, fields: { uid: S(uid), repo: S(rp.id), rn: S(rp.name), path: S(p), size: I(size), sha: S(sha), mime: S(binMime(p)), n: I(n), got: I(0), st: S("pending"), at: I(now) } }, currentDocument: { exists: false } }]);
+    return J({ ok: true, fid, chunk: CH, n });
+  }
 
   if (op === "ls") {
     const ds = await db.query({ from: [{ collectionId: "rfiles" }], where: eq("repo", rp.id), select: { fields: ["path", "size", "mime", "url"].map(f => ({ fieldPath: f })) }, limit: MAXF + 5 });
@@ -335,7 +425,7 @@ async function handle(db, E, { b, op, uid, t, now, meta }) {
     }
     meta.n = changes.length;
     if (changes.length) {
-      for (const c of changes) writes.push(fileDoc(db, rp.id, uid, c.p, c.text, now));
+      for (const c of changes) { writes.push(fileDoc(db, rp.id, uid, c.p, c.text, now)); const o = cur.get(c.p); if (o && o.url && blobFid(o.url)) writes.push(...await blobCleanup(db, blobFid(o.url))) }
       const m = msg || (changes.length === 1 ? (changes[0].op === "a" ? "Adiciona " : "Atualiza ") + changes[0].p : "Envia " + changes.length + " arquivos pelo terminal");
       writes.push(...commitWrites(db, { repoId: rp.id, uid, msg: m, changes, now }));
       writes.push(repoTouch(db, rp.id, now));
@@ -355,6 +445,7 @@ async function handle(db, E, { b, op, uid, t, now, meta }) {
     if (!d || un(d.fields).uid !== uid) return J({ ok: false, error: "arquivo_nao_encontrado" }, 404);
     const x = un(d.fields), msg = typeof b.msg === "string" && b.msg.trim() ? b.msg.trim().slice(0, 200) : "Remove " + b.path;
     const w = [{ delete: db.root + "/rfiles/" + fid }];
+    if (x.url && blobFid(x.url)) w.push(...await blobCleanup(db, blobFid(x.url)));
     w.push(...commitWrites(db, { repoId: rp.id, uid, msg, changes: [{ p: b.path, op: "d", size: x.size || 0, text: x.url ? null : x.content, bin: !!x.url }], now }));
     w.push(repoTouch(db, rp.id, now));
     await db.commit(w); meta.n = 1;
@@ -362,3 +453,5 @@ async function handle(db, E, { b, op, uid, t, now, meta }) {
   }
   return J({ ok: false, error: "operacao_invalida" }, 400);
 }
+
+export const _fb = { loadSA, accessToken, mk, un };
